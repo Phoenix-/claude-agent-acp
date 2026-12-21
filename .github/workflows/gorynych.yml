@@ -1,0 +1,111 @@
+name: Gorynych stable
+on:
+  push:
+    branches: [gorynych]
+  workflow_dispatch:
+  schedule:
+    - cron: "23 */4 * * *"
+
+permissions:
+  contents: read
+concurrency: gorynych-stable
+
+jobs:
+  verify:
+    if: github.repository == 'Phoenix-/claude-agent-acp' && github.ref == 'refs/heads/gorynych'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      tree: ${{ steps.merge.outputs.tree }}
+      upstream: ${{ steps.merge.outputs.upstream }}
+      version: ${{ steps.merge.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: merge
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          repo=agentclientprotocol/claude-agent-acp
+          tag=$(gh api repos/$repo/releases/latest --jq .tag_name)
+          [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          git fetch --no-tags https://github.com/$repo.git "refs/tags/$tag"
+          sha=$(git rev-parse 'FETCH_HEAD^{commit}')
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git merge --no-ff --no-commit "$sha"
+          git restore --source=HEAD --staged --worktree .github/workflows
+          tree=$(git write-tree)
+          version="${tag#v}-gorynych.g${tree:0:12}"
+          if gh release view "v$version" --json isDraft --jq '.isDraft' | grep -qx false; then
+            exit 0
+          fi
+          echo "tree=$tree" >> "$GITHUB_OUTPUT"
+          echo "upstream=$sha" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - if: steps.merge.outputs.tree
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: "lts/*"
+      - if: steps.merge.outputs.tree
+        env:
+          VERSION: ${{ steps.merge.outputs.version }}
+        run: |
+          test "$(node -p 'require("./package.json").version')" = "${VERSION%%-*}"
+          npm ci --ignore-scripts
+          npm run check
+          npm run build
+          npm run test:run
+          npm version --no-git-tag-version --ignore-scripts "$VERSION"
+          npm run build
+          npm pack --ignore-scripts --pack-destination "$RUNNER_TEMP"
+          cd "$RUNNER_TEMP"
+          mv "agentclientprotocol-claude-agent-acp-$VERSION.tgz" claude-agent-acp.tgz
+          sha256sum claude-agent-acp.tgz > SHA256SUMS
+      - if: steps.merge.outputs.tree
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: package
+          path: |
+            ${{ runner.temp }}/claude-agent-acp.tgz
+            ${{ runner.temp }}/SHA256SUMS
+          if-no-files-found: error
+
+  publish:
+    needs: verify
+    if: needs.verify.outputs.tree
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: package
+          path: ${{ runner.temp }}/release
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          TREE: ${{ needs.verify.outputs.tree }}
+          SHA: ${{ needs.verify.outputs.upstream }}
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          [[ $SHA =~ ^[0-9a-f]{40}$ && $TREE =~ ^[0-9a-f]{40}$ ]]
+          [[ $VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+-gorynych\.g[0-9a-f]{12}$ ]]
+          git fetch --no-tags https://github.com/agentclientprotocol/claude-agent-acp.git "$SHA"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git merge --no-ff --no-commit "$SHA"
+          git restore --source=HEAD --staged --worktree .github/workflows
+          test "$(git write-tree)" = "$TREE"
+          if git rev-parse -q --verify MERGE_HEAD; then
+            git commit -m "chore: merge Claude ACP v${VERSION%%-*}"
+          fi
+          git push origin HEAD:refs/heads/gorynych
+          gh release create "v$VERSION" --target "$(git rev-parse HEAD)" --prerelease \
+            --title "Claude ACP $VERSION" --notes "Gorynych build from agentclientprotocol/claude-agent-acp@$SHA with native v2 steering." \
+            "$RUNNER_TEMP/release/claude-agent-acp.tgz" "$RUNNER_TEMP/release/SHA256SUMS"
