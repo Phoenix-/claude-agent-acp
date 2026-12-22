@@ -8,5 +8,20 @@
     "name": "patch/session-crons",
     "commit": "6adcc45557e8f3157183d6c330dbadff770eb280",
     "pr": "https://github.com/agentclientprotocol/claude-agent-acp/pull/1896"
+  },
+  {
+    "name": "fix/windows-process-start",
+    "commit": "199d31bb88722d1b33c3ab631908e4966bfd0ac6",
+    "pr": "https://github.com/agentclientprotocol/claude-agent-acp/pull/1881"
+  },
+  {
+    "name": "fix/resume-updated-at",
+    "commit": "980d99b502c6ecbbf1e49e41dfc3d18b23c0dcee",
+    "pr": "https://github.com/Phoenix-/gorynych/issues/166"
+  },
+  {
+    "name": "patch/autonomous-turn-cancel",
+    "commit": "61bd540dcb53096c16f39c2b83a444bf34c0090b",
+    "pr": "https://github.com/agentclientprotocol/claude-agent-acp/pull/1870"
   }
 ]
