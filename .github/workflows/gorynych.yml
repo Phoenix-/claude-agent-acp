@@ -16,15 +16,19 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     outputs:
-      tree: ${{ steps.merge.outputs.tree }}
-      upstream: ${{ steps.merge.outputs.upstream }}
-      version: ${{ steps.merge.outputs.version }}
+      tree: ${{ steps.compose.outputs.tree }}
+      upstream: ${{ steps.compose.outputs.upstream }}
+      version: ${{ steps.compose.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           fetch-depth: 0
           persist-credentials: false
-      - id: merge
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: "24"
+      - run: node --test .github/compose.test.mjs
+      - id: compose
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -35,23 +39,17 @@ jobs:
           sha=$(git rev-parse 'FETCH_HEAD^{commit}')
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git merge --no-ff --no-commit "$sha"
-          git restore --source=HEAD --staged --worktree .github/workflows
-          tree=$(git write-tree)
-          version="${tag#v}-gorynych.g${tree:0:12}"
+          node .github/compose.mjs "$tag" "$sha" "$RUNNER_TEMP/recipe"
+          source "$RUNNER_TEMP/recipe"
           if gh release view "v$version" --json isDraft --jq '.isDraft' | grep -qx false; then
             exit 0
           fi
-          echo "tree=$tree" >> "$GITHUB_OUTPUT"
-          echo "upstream=$sha" >> "$GITHUB_OUTPUT"
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-      - if: steps.merge.outputs.tree
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
-        with:
-          node-version: "lts/*"
-      - if: steps.merge.outputs.tree
+          cat "$RUNNER_TEMP/recipe" >> "$GITHUB_OUTPUT"
+          git worktree add --detach "$RUNNER_TEMP/source" "$target"
+      - if: steps.compose.outputs.tree
+        working-directory: ${{ runner.temp }}/source
         env:
-          VERSION: ${{ steps.merge.outputs.version }}
+          VERSION: ${{ steps.compose.outputs.version }}
         run: |
           test "$(node -p 'require("./package.json").version')" = "${VERSION%%-*}"
           npm ci --ignore-scripts
@@ -64,7 +62,7 @@ jobs:
           cd "$RUNNER_TEMP"
           mv "agentclientprotocol-claude-agent-acp-$VERSION.tgz" claude-agent-acp.tgz
           sha256sum claude-agent-acp.tgz > SHA256SUMS
-      - if: steps.merge.outputs.tree
+      - if: steps.compose.outputs.tree
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: package
@@ -84,6 +82,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           fetch-depth: 0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: "24"
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           name: package
@@ -95,17 +96,20 @@ jobs:
           VERSION: ${{ needs.verify.outputs.version }}
         run: |
           [[ $SHA =~ ^[0-9a-f]{40}$ && $TREE =~ ^[0-9a-f]{40}$ ]]
-          [[ $VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+-gorynych\.g[0-9a-f]{12}$ ]]
+          [[ $VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+-gorynych\.[1-9][0-9]*$ ]]
           git fetch --no-tags https://github.com/agentclientprotocol/claude-agent-acp.git "$SHA"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git merge --no-ff --no-commit "$SHA"
-          git restore --source=HEAD --staged --worktree .github/workflows
-          test "$(git write-tree)" = "$TREE"
-          if git rev-parse -q --verify MERGE_HEAD; then
-            git commit -m "chore: merge Claude ACP v${VERSION%%-*}"
+          node .github/compose.mjs "v${VERSION%%-*}" "$SHA" "$RUNNER_TEMP/recipe"
+          source "$RUNNER_TEMP/recipe"
+          test "$tree" = "$TREE"
+          test "$version" = "$VERSION"
+          if git show-ref --verify --quiet "refs/tags/v$version"; then
+            test "$(git rev-parse "refs/tags/v$version^{commit}")" = "$target"
+          else
+            git push origin "$target:refs/tags/v$version"
           fi
-          git push origin HEAD:refs/heads/gorynych
-          gh release create "v$VERSION" --target "$(git rev-parse HEAD)" --prerelease \
-            --title "Claude ACP $VERSION" --notes "Gorynych build from agentclientprotocol/claude-agent-acp@$SHA with native v2 steering." \
+          git show -s --format=%B "$target" > "$RUNNER_TEMP/notes"
+          gh release create "v$version" --verify-tag --prerelease \
+            --title "Claude ACP $version" --notes-file "$RUNNER_TEMP/notes" \
             "$RUNNER_TEMP/release/claude-agent-acp.tgz" "$RUNNER_TEMP/release/SHA256SUMS"
