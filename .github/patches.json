@@ -3,5 +3,10 @@
     "name": "patch/native-steering",
     "commit": "48f994a50273839b4cf7c8d08dd37192650577f9",
     "pr": "https://github.com/agentclientprotocol/claude-agent-acp/pull/1682"
+  },
+  {
+    "name": "patch/session-crons",
+    "commit": "6adcc45557e8f3157183d6c330dbadff770eb280",
+    "pr": "https://github.com/agentclientprotocol/claude-agent-acp/pull/1896"
   }
 ]
