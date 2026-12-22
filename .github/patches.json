@@ -17,7 +17,7 @@
   {
     "name": "fix/resume-updated-at",
     "commit": "980d99b502c6ecbbf1e49e41dfc3d18b23c0dcee",
-    "pr": "https://github.com/Phoenix-/gorynych/issues/166"
+    "pr": "https://github.com/Phoenix-/claude-agent-acp/tree/fix/resume-updated-at"
   },
   {
     "name": "patch/autonomous-turn-cancel",
