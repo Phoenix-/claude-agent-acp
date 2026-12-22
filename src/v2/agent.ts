@@ -31,6 +31,12 @@ import {
   type SDKUserMessage,
   type SessionMessage,
 } from "@anthropic-ai/claude-agent-sdk";
+import {
+  STEER_METHOD,
+  parseSteerRequest,
+  type SteerRequest,
+  type SteerResponse,
+} from "../steering.js";
 import packageJson from "../../package.json" with { type: "json" };
 import { sessionAdapterOptions } from "../adapter-command.js";
 import { messageIdForGrouping } from "../sdk-to-acp.js";
@@ -247,6 +253,9 @@ export function v2AgentApp(
       .onRequest(v2.methods.agent.session.rewind, ({ params }) => agent.rewindSession(params))
       .onRequest(v2.methods.agent.session.prompt, ({ params, signal }) =>
         agent.prompt(params, signal),
+      )
+      .onRequest(STEER_METHOD, parseSteerRequest, ({ params, signal }) =>
+        agent.steer(params, signal),
       )
       .onRequest(v2.methods.agent.terminal.cancel, ({ params }) =>
         agent.cancelItem(params.sessionId, { terminalId: params.terminalId }),
@@ -545,7 +554,11 @@ class V2Agent implements AgentHandle, SessionConnection {
     const { authMethods, auth, _meta } = this.auth.initialize(request.capabilities);
     const airMeta = airInitializeMeta(this.air, ...this.sessionIndex.capabilities());
     return {
-      _meta: { ...airMeta, sessionRead: SESSION_READ_SUBAGENTS_CAPABILITY },
+      _meta: {
+        ...airMeta,
+        sessionRead: SESSION_READ_SUBAGENTS_CAPABILITY,
+        steering: { supported: true },
+      },
       protocolVersion: v2.PROTOCOL_VERSION,
       info: { name: packageJson.name, title: "Claude Agent", version: packageJson.version },
       capabilities: {
@@ -648,6 +661,23 @@ class V2Agent implements AgentHandle, SessionConnection {
       if (!response.rewound) throw rewindRefusedError(params, response.reason);
       return {};
     });
+  }
+
+  async steer(
+    { sessionId, prompt, _meta }: SteerRequest,
+    signal: AbortSignal,
+  ): Promise<SteerResponse> {
+    if (signal.aborted) throw RequestError.requestCancelled();
+    const session = this.session(sessionId, STEER_METHOD);
+    const request = { sessionId, prompt };
+    if (session.injectSteer(request)) return { outcome: "injected" };
+    if (_meta?.steering?.idleBehavior === "promptRequired") {
+      return { outcome: "promptRequired", reason: "noRunningTurn" };
+    }
+    // V2 answers a prompt at insertion, so guard and runtime refusals can
+    // reach the extension caller without waiting for turn completion.
+    await this.prompt(request, signal);
+    return { outcome: "startedNewTurn" };
   }
 
   async newSession(params: v2.NewSessionRequest): Promise<v2.NewSessionResponse> {
@@ -1466,6 +1496,8 @@ class V2Agent implements AgentHandle, SessionConnection {
       additionalDirectories,
       sessionAdapterOptions(params),
     );
+    const scheduleHooks =
+      !optionsOnly && perTaskStopAffordance ? session.tasks.schedules.hooks() : {};
     const elicitationOptions = session.elicitations.queryOptions();
     const subagent = subagentHooks((input) => session.tasks.subagentHook(input));
     // None for a query without `acp` servers. A resume cannot give a running
@@ -1548,7 +1580,9 @@ class V2Agent implements AgentHandle, SessionConnection {
           fileChangePreviewHook(session, this.logger),
           ...(mcpToolUse ? [mcpToolUse.PreToolUse] : []),
         ],
+        ...scheduleHooks,
         PostToolUse: [
+          ...(scheduleHooks.PostToolUse ?? []),
           subagent.PostToolUse,
           ...(mcpToolUse ? [mcpToolUse.PostToolUse] : []),
           {
