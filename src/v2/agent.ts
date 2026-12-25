@@ -145,6 +145,7 @@ import { reportHooks } from "./reports.js";
 import { savedSessionStatus } from "../session-status.js";
 import { SessionRestarts, type SetupParams } from "./restarts.js";
 import { renderSessionRead } from "./session-read.js";
+import { PROCESSED_METHOD, STEERING_PROCESSED } from "./steering-processing.js";
 import { V2Session, type SessionConnection } from "./session.js";
 import {
   afterSetupResponse,
@@ -533,6 +534,17 @@ class V2Agent implements AgentHandle, SessionConnection {
     return this.quota.status();
   }
 
+  get processingEnabled(): boolean {
+    return this.steeringMessageIds && this.clientCapabilities?._meta?.[STEERING_PROCESSED] === true;
+  }
+
+  steeringProcessed(sessionId: string, messageId: string, resultId: string): void {
+    if (!this.processingEnabled) return;
+    this.ctx.notify(PROCESSED_METHOD, { sessionId, messageId, resultId }).catch((error) => {
+      this.logger.error("Failed to send steering evidence", error);
+    });
+  }
+
   private get steeringMessageIds(): boolean {
     return this.clientCapabilities?._meta?.[STEERING_MESSAGE_ID] === true;
   }
@@ -563,6 +575,7 @@ class V2Agent implements AgentHandle, SessionConnection {
         ...airMeta,
         sessionRead: SESSION_READ_SUBAGENTS_CAPABILITY,
         steering: { supported: true },
+        ...(this.processingEnabled ? { [STEERING_PROCESSED]: true } : {}),
         ...(this.steeringMessageIds ? { [STEERING_MESSAGE_ID]: true } : {}),
       },
       protocolVersion: v2.PROTOCOL_VERSION,

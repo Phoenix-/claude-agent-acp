@@ -4,6 +4,7 @@
  * against the v2 schema before the SDK handles them.
  */
 import { randomUUID } from "node:crypto";
+import { SteeringProcessing } from "../../v2/steering-processing.js";
 import { appendFile, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -3806,6 +3807,38 @@ function scriptTurns(...turns: TurnScript[]): string[] {
 }
 
 describe("ACP v2 steering", () => {
+  it.each([
+    { request: true, reply: true, success: true, expected: ["a", "b"] },
+    { request: false, reply: true, success: true, expected: [] },
+    { request: true, reply: false, success: true, expected: [] },
+    { request: true, reply: true, success: false, expected: [] },
+  ])(
+    "matches extension submissions only ($request, $reply, $success)",
+    ({ request, reply, success, expected }) => {
+      const evidence = new SteeringProcessing();
+      for (const id of ["a", "b", "cancelled", "other"]) evidence.submitted(id);
+      const ids = ["original", "a", "b", "b", "cancelled"];
+      if (request) evidence.request(ids);
+      if (reply) evidence.assistant();
+      evidence.forget("cancelled");
+      expect(evidence.finish(ids, success)).toEqual(expected);
+      expect(evidence.finish(ids, true)).toEqual([]);
+    },
+  );
+
+  it("does not reuse observations across a reset or a different result", () => {
+    const evidence = new SteeringProcessing();
+    evidence.submitted("a");
+    evidence.request(["a"]);
+    evidence.assistant();
+    evidence.reset();
+    expect(evidence.finish(["a"], true)).toEqual([]);
+    evidence.submitted("b");
+    evidence.request(["b"]);
+    evidence.assistant();
+    expect(evidence.finish(undefined, true)).toEqual([]);
+    expect(evidence.finish(["b"], true)).toEqual([]);
+  });
   it("keeps an idle steer host-owned on request and otherwise starts a prompt", async () => {
     const echoed = scriptTurns(async function* (options) {
       yield result(options);

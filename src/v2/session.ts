@@ -112,8 +112,12 @@ import { RemoteControlAtStartup } from "../remote-control.js";
 import { clearTaskState } from "../tools.js";
 import { SessionTasks, type RequestTarget, type RequestContext } from "./tasks.js";
 
+import { SteeringProcessing } from "./steering-processing.js";
+
 /** What a session needs of its connection. */
 export interface SessionConnection {
+  readonly processingEnabled?: boolean;
+  steeringProcessed?(sessionId: string, messageId: string, resultId: string): void;
   sessionTurnStarted(sessionId: string): void;
   sessionIndexChanged(sessionId: string): void;
   clientTitle(title: string): string;
@@ -193,6 +197,7 @@ export class V2Session implements RequestTarget {
   /** Priority prompts whose reply still belongs to the open foreground work. */
   private readonly steeredPrompts = new Set<string>();
   /** Extension steers sent to Claude Code but not yet taken in. */
+  private readonly processing = new SteeringProcessing();
   private readonly queuedExtensionSteers = new Set<string>();
   /** Whether a turn of Claude Code is open: the session's foreground work. */
   private foreground = false;
@@ -626,6 +631,7 @@ export class V2Session implements RequestTarget {
     const message = { ...promptToClaude(request), uuid };
     this.reports.disarmIdleCompaction("steer");
     this.queuedExtensionSteers.add(uuid);
+    if (this.connection.processingEnabled) this.processing.submitted(uuid);
     this.pushPrompt(message, true);
     return uuid;
   }
@@ -852,6 +858,7 @@ export class V2Session implements RequestTarget {
   async cancel({ awaitInterrupt = true } = {}): Promise<void> {
     if (this.closed || !this.query) return;
     this.reports.disarmIdleCompaction("cancel");
+    this.processing.reset();
     const queuedExtensionSteers = [...this.queuedExtensionSteers];
     this.stopForeground();
     // `cancelQueued` is untyped in the SDK (`Query.interrupt` takes it since
@@ -1273,6 +1280,8 @@ export class V2Session implements RequestTarget {
           if (this.turnLocalCommand && message.message.model === "<synthetic>") return;
           this.outputStarts();
           this.wentOnPastApiError();
+          if (message.request_id && !message.error && message.message.model !== "<synthetic>")
+            this.processing.assistant();
           this.reports.assistant(message);
         }
         this.output.assistant(message);
@@ -1318,6 +1327,7 @@ export class V2Session implements RequestTarget {
             // Each model request starts with one, which lists the prompts it serves.
             if (message.status === "requesting") {
               const prompts = (message as { user_message_uuids?: unknown }).user_message_uuids;
+              this.processing.request(prompts);
               this.stopped.requesting(Array.isArray(prompts) ? prompts : []);
             }
             this.report(message);
@@ -1397,6 +1407,7 @@ export class V2Session implements RequestTarget {
   private lifecycle(frame: CommandLifecycleFrame): void | Promise<void> {
     this.lifecycleFrames = true;
     const uuid = frame.command_uuid;
+    if (["cancelled", "discarded", "refused"].includes(frame.state)) this.processing.forget(uuid);
     switch (frame.state) {
       case "started":
         this.promptStarted(uuid);
@@ -1494,7 +1505,10 @@ export class V2Session implements RequestTarget {
   private result(message: SDKResultMessage): void | Promise<void> {
     // Every result moves the usage reading on, also one that ends nothing.
     const end = this.usage.record(message);
-    if (isPlaceholderResult(message)) return;
+    if (isPlaceholderResult(message)) {
+      this.processing.reset();
+      return;
+    }
     this.idleOwed = true;
     const served =
       message.user_message_uuids ?? (message.user_message_uuid ? [message.user_message_uuid] : []);
@@ -1515,6 +1529,22 @@ export class V2Session implements RequestTarget {
       }
     }
     const { dropped, interrupted } = this.stopped.result(message);
+    const processed = this.processing.finish(
+      message.user_message_uuids,
+      !dropped &&
+        !interrupted &&
+        !this.cancelledWork &&
+        !this.turnLocalCommand &&
+        message.subtype === "success" &&
+        !message.is_error &&
+        message.terminal_reason === "completed" &&
+        message.session_id === this.sessionId &&
+        !!message.uuid &&
+        !message.local_command &&
+        !isExitPlanInterruptionResult(message, this.exitPlanInterruption),
+    );
+    for (const uuid of processed)
+      this.connection.steeringProcessed?.(this.sessionId, uuid, message.uuid);
     // Also a dropped result: the cancel's interrupt reached no further.
     this.tasks.foregroundCancelEnded();
     if (dropped) {
