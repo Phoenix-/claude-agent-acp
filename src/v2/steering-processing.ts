@@ -26,6 +26,11 @@ export class SteeringProcessing {
     this.requesting.clear();
   }
 
+  clear(): void {
+    this.pending.clear();
+    this.reset();
+  }
+
   reset(): void {
     this.requesting.clear();
     this.answered.clear();

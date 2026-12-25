@@ -448,6 +448,7 @@ export class V2Session implements RequestTarget {
     keys: PromptKeys,
     { resumed = false, mcpServersRefused = false } = {},
   ): void {
+    this.processing.clear();
     this.query = query;
     this.config = config;
     this.keys = keys;
@@ -1178,6 +1179,7 @@ export class V2Session implements RequestTarget {
    * republish stale tasks, and the title and the idle compaction start over.
    */
   private conversationReset(): void {
+    this.processing.clear();
     // First, the subagents of the dropped conversation end.
     this.tasks.conversationReset();
     clearTaskState(this.output.taskState);
@@ -1753,6 +1755,8 @@ export class V2Session implements RequestTarget {
 
   /** Ends the open turn: its idle goes out with the turn's outcome. */
   private closeTurn(): void {
+    // A turn may end without a result. Queued commands can survive it.
+    this.processing.reset();
     if (!this.foreground || this.steeredPrompts.size > 0) return;
     // A subagent's end that still waited for its messages, before the turn's idle.
     this.tasks.turnClosed();
@@ -1941,6 +1945,7 @@ export class V2Session implements RequestTarget {
     // The query's close or failure owns the turn's outcome.
     this.steeredPrompts.clear();
     this.queuedExtensionSteers.clear();
+    this.processing.clear();
     for (const uuid of [...this.pending.keys()]) this.failPrompt(uuid, error);
   }
 }

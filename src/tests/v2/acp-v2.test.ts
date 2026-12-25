@@ -3826,6 +3826,20 @@ describe("ACP v2 steering", () => {
     },
   );
 
+  it("keeps queued input across turn boundaries but forgets it on query replacement", () => {
+    const evidence = new SteeringProcessing();
+    evidence.submitted("a");
+    evidence.reset();
+    evidence.request(["a"]);
+    evidence.assistant();
+    expect(evidence.finish(["a"], true)).toEqual(["a"]);
+    evidence.submitted("b");
+    evidence.clear();
+    evidence.request(["b"]);
+    evidence.assistant();
+    expect(evidence.finish(["b"], true)).toEqual([]);
+  });
+
   it("does not reuse observations across a reset or a different result", () => {
     const evidence = new SteeringProcessing();
     evidence.submitted("a");
