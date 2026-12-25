@@ -101,6 +101,12 @@ Clients can also send `_session/steering` with `sessionId` and `prompt` to get a
 response as soon as the message enters Claude Code's queue. Both paths defer delivery while
 permission or elicitation input is open.
 
+ACP v2 clients can offer `capabilities._meta["gorynych/steeringMessageId"]: true`.
+The adapter echoes the flag in the initialize result's top-level `_meta` and includes
+`_meta["gorynych/steeringMessageId"]` on `injected` results only. The value is the UUID
+sent to Claude Code. It identifies the submission even if delivery is deferred or cancelled.
+It does not prove that the model consumed it.
+
 With no foreground work, `_session/steering` starts a prompt and returns `startedNewTurn` once
 Claude Code takes it in. Set `_meta.steering.idleBehavior` to `"promptRequired"` to receive
 `{ "outcome": "promptRequired", "reason": "noRunningTurn" }` without starting a prompt.

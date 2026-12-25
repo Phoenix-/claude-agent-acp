@@ -602,10 +602,10 @@ export class V2Session implements RequestTarget {
   }
 
   /** The extension acknowledges injection before Claude Code takes the message in. */
-  injectSteer(params: v2.PromptRequest): boolean {
+  injectSteer(params: v2.PromptRequest): string | undefined {
     if (this.closed) throw RequestError.sessionNotFound(this.sessionId);
     const request = v1PromptRequest(params);
-    if (!this.foreground) return false;
+    if (!this.foreground) return undefined;
     if (
       this.cancelledWork ||
       this.interrupting ||
@@ -627,7 +627,7 @@ export class V2Session implements RequestTarget {
     this.reports.disarmIdleCompaction("steer");
     this.queuedExtensionSteers.add(uuid);
     this.pushPrompt(message, true);
-    return true;
+    return uuid;
   }
 
   /** Applies Claude Code priority before sending a follow-up to the running turn. */

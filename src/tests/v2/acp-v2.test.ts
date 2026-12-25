@@ -3813,7 +3813,7 @@ describe("ACP v2 steering", () => {
     });
     const client = v2Client();
     await client.app.connectWith(connectRouter(), async (agent) => {
-      await initializeV2(agent);
+      await initializeV2(agent, { _meta: { "gorynych/steeringMessageId": true } });
       const { sessionId } = await agent.request(v2.methods.agent.session.new, { cwd });
       const prompt = text("follow up");
       await expect(
@@ -3932,16 +3932,28 @@ describe("ACP v2 steering", () => {
         while (!(await input.next()).done);
       };
       await client.app.connectWith(connectRouter(), async (agent) => {
-        await initializeV2(agent, { elicitation: { form: {} } });
+        const initialized = await initializeV2(agent, {
+          elicitation: { form: {} },
+          _meta: { "gorynych/steeringMessageId": true },
+        });
+        expect(initialized._meta?.["gorynych/steeringMessageId"]).toBe(true);
         const { sessionId } = await agent.request(v2.methods.agent.session.new, { cwd });
         await agent.request(v2.methods.agent.session.prompt, { sessionId, prompt: text("first") });
         const requests =
           scenario === "permission" ? client.permissionRequests : client.elicitations;
         await vi.waitFor(() => expect(requests).toHaveLength(1));
-        await expect(
-          agent.request("_session/steering", { sessionId, prompt: text("follow up") }),
-        ).resolves.toEqual({ outcome: "injected" });
-        expect(await steered.promise).toMatchObject({ priority: "later" });
+        const accepted = await agent.request("_session/steering", {
+          sessionId,
+          prompt: text("follow up"),
+          _meta: { "gorynych/messageId": "client-id" },
+        });
+        const submitted = await steered.promise;
+        expect(submitted).toMatchObject({ priority: "later", uuid: expect.any(String) });
+        expect(submitted.uuid).not.toBe("client-id");
+        expect(accepted).toEqual({
+          outcome: "injected",
+          _meta: { "gorynych/steeringMessageId": submitted.uuid },
+        });
         expect(await agent.request(v2.methods.agent.session.status, { sessionId })).toMatchObject({
           state: { state: "requires_action" },
         });

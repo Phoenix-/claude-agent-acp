@@ -33,6 +33,7 @@ import {
 } from "@anthropic-ai/claude-agent-sdk";
 import {
   STEER_METHOD,
+  STEERING_MESSAGE_ID,
   parseSteerRequest,
   type SteerRequest,
   type SteerResponse,
@@ -532,6 +533,10 @@ class V2Agent implements AgentHandle, SessionConnection {
     return this.quota.status();
   }
 
+  private get steeringMessageIds(): boolean {
+    return this.clientCapabilities?._meta?.[STEERING_MESSAGE_ID] === true;
+  }
+
   // --- Requests --------------------------------------------------------------
 
   /**
@@ -558,6 +563,7 @@ class V2Agent implements AgentHandle, SessionConnection {
         ...airMeta,
         sessionRead: SESSION_READ_SUBAGENTS_CAPABILITY,
         steering: { supported: true },
+        ...(this.steeringMessageIds ? { [STEERING_MESSAGE_ID]: true } : {}),
       },
       protocolVersion: v2.PROTOCOL_VERSION,
       info: { name: packageJson.name, title: "Claude Agent", version: packageJson.version },
@@ -670,7 +676,12 @@ class V2Agent implements AgentHandle, SessionConnection {
     if (signal.aborted) throw RequestError.requestCancelled();
     const session = this.session(sessionId, STEER_METHOD);
     const request = { sessionId, prompt };
-    if (session.injectSteer(request)) return { outcome: "injected" };
+    const uuid = session.injectSteer(request);
+    if (uuid !== undefined) {
+      return this.steeringMessageIds
+        ? { outcome: "injected", _meta: { [STEERING_MESSAGE_ID]: uuid } }
+        : { outcome: "injected" };
+    }
     if (_meta?.steering?.idleBehavior === "promptRequired") {
       return { outcome: "promptRequired", reason: "noRunningTurn" };
     }
