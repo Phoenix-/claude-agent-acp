@@ -3808,6 +3808,93 @@ function scriptTurns(...turns: TurnScript[]): string[] {
 
 describe("ACP v2 steering", () => {
   it.each([
+    { ids: true, processing: true, attempts: true },
+    { ids: true, processing: true, attempts: false },
+    { ids: true, processing: false, attempts: true },
+    { ids: false, processing: true, attempts: true },
+  ])(
+    "negotiates attempt tokens ($ids, $processing, $attempts)",
+    async ({ ids, processing, attempts }) => {
+      const client = v2Client();
+      const seen: unknown[] = [];
+      const key = "gorynych/steeringAttempt";
+      const nativeKey = "gorynych/steeringMessageId";
+      const resultId = randomUUID();
+      const enabled = ids && processing && attempts;
+      const valid = ["a".repeat(32), "b".repeat(32)];
+      const offers = [...valid, undefined, "0".repeat(32), "C".repeat(32), "short", 123];
+      const submitted: SDKUserMessage[] = [];
+      const ready = Promise.withResolvers<void>();
+      sdk.run = async function* (prompts, options) {
+        const input = prompts[Symbol.asyncIterator]();
+        const first: SDKUserMessage = (await input.next()).value;
+        yield steerEcho(first, options);
+        while (submitted.length < offers.length) submitted.push((await input.next()).value);
+        ready.resolve();
+        const list = [first.uuid, ...submitted.map((s) => s.uuid).reverse()];
+        yield {
+          type: "system",
+          subtype: "status",
+          status: "requesting",
+          session_id: options.sessionId,
+          user_message_uuids: list,
+        };
+        yield { ...assistantText(options, "answer"), request_id: "req_test" };
+        yield result(options, {
+          uuid: resultId,
+          terminal_reason: "completed",
+          user_message_uuid: first.uuid,
+          user_message_uuids: list,
+        });
+        yield idleState(options);
+        while (!(await input.next()).done);
+      };
+      await client.app
+        .onNotification(
+          "_gorynych/steeringProcessed",
+          (p) => p as Record<string, unknown>,
+          ({ params }) => {
+            seen.push(params);
+          },
+        )
+        .connectWith(connectRouter(), async (agent) => {
+          const init = await initializeV2(agent, {
+            _meta: { [nativeKey]: ids, "gorynych/steeringProcessed": processing, [key]: attempts },
+          });
+          expect(init._meta?.[key]).toBe(enabled ? true : undefined);
+          const { sessionId } = await agent.request(v2.methods.agent.session.new, { cwd });
+          await agent.request(v2.methods.agent.session.prompt, {
+            sessionId,
+            prompt: text("first"),
+          });
+          const replies: unknown[] = [];
+          for (const token of offers)
+            replies.push(
+              await agent.request("_session/steering", {
+                sessionId,
+                prompt: text("same"),
+                _meta: { [key]: token },
+              }),
+            );
+          await ready.promise;
+          await vi.waitFor(() =>
+            expect(client.updates("state_update").some((u) => u.state === "idle")).toBe(true),
+          );
+          const expected = submitted.map((s, i) => {
+            const token = enabled && i < valid.length ? { [key]: valid[i] } : undefined;
+            expect(replies[i]).toEqual({
+              outcome: "injected",
+              ...(ids ? { _meta: { [nativeKey]: s.uuid, ...token } } : {}),
+            });
+            if (i < valid.length) expect(JSON.stringify(s)).not.toContain(valid[i]);
+            return { sessionId, messageId: s.uuid, resultId, ...(token ? { _meta: token } : {}) };
+          });
+          expect(seen).toEqual(ids && processing ? expected.reverse() : []);
+        });
+    },
+  );
+
+  it.each([
     { request: true, reply: true, success: true, expected: ["a", "b"] },
     { request: false, reply: true, success: true, expected: [] },
     { request: true, reply: false, success: true, expected: [] },
@@ -3821,7 +3908,7 @@ describe("ACP v2 steering", () => {
       if (request) evidence.request(ids);
       if (reply) evidence.assistant();
       evidence.forget("cancelled");
-      expect(evidence.finish(ids, success)).toEqual(expected);
+      expect(evidence.finish(ids, success).map(({ uuid }) => uuid)).toEqual(expected);
       expect(evidence.finish(ids, true)).toEqual([]);
     },
   );
@@ -3832,7 +3919,7 @@ describe("ACP v2 steering", () => {
     evidence.reset();
     evidence.request(["a"]);
     evidence.assistant();
-    expect(evidence.finish(["a"], true)).toEqual(["a"]);
+    expect(evidence.finish(["a"], true)).toEqual([{ uuid: "a", attempt: undefined }]);
     evidence.submitted("b");
     evidence.clear();
     evidence.request(["b"]);

@@ -117,7 +117,12 @@ import { SteeringProcessing } from "./steering-processing.js";
 /** What a session needs of its connection. */
 export interface SessionConnection {
   readonly processingEnabled?: boolean;
-  steeringProcessed?(sessionId: string, messageId: string, resultId: string): void;
+  steeringProcessed?(
+    sessionId: string,
+    messageId: string,
+    resultId: string,
+    attempt?: string,
+  ): void;
   sessionTurnStarted(sessionId: string): void;
   sessionIndexChanged(sessionId: string): void;
   clientTitle(title: string): string;
@@ -608,7 +613,7 @@ export class V2Session implements RequestTarget {
   }
 
   /** The extension acknowledges injection before Claude Code takes the message in. */
-  injectSteer(params: v2.PromptRequest): string | undefined {
+  injectSteer(params: v2.PromptRequest, attempt?: string): string | undefined {
     if (this.closed) throw RequestError.sessionNotFound(this.sessionId);
     const request = v1PromptRequest(params);
     if (!this.foreground) return undefined;
@@ -632,7 +637,7 @@ export class V2Session implements RequestTarget {
     const message = { ...promptToClaude(request), uuid };
     this.reports.disarmIdleCompaction("steer");
     this.queuedExtensionSteers.add(uuid);
-    if (this.connection.processingEnabled) this.processing.submitted(uuid);
+    if (this.connection.processingEnabled) this.processing.submitted(uuid, attempt);
     this.pushPrompt(message, true);
     return uuid;
   }
@@ -1545,8 +1550,8 @@ export class V2Session implements RequestTarget {
         !message.local_command &&
         !isExitPlanInterruptionResult(message, this.exitPlanInterruption),
     );
-    for (const uuid of processed)
-      this.connection.steeringProcessed?.(this.sessionId, uuid, message.uuid);
+    for (const { uuid, attempt } of processed)
+      this.connection.steeringProcessed?.(this.sessionId, uuid, message.uuid, attempt);
     // Also a dropped result: the cancel's interrupt reached no further.
     this.tasks.foregroundCancelEnded();
     if (dropped) {

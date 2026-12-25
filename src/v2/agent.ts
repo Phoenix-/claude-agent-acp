@@ -33,6 +33,7 @@ import {
 } from "@anthropic-ai/claude-agent-sdk";
 import {
   STEER_METHOD,
+  STEERING_ATTEMPT,
   STEERING_MESSAGE_ID,
   parseSteerRequest,
   type SteerRequest,
@@ -538,11 +539,27 @@ class V2Agent implements AgentHandle, SessionConnection {
     return this.steeringMessageIds && this.clientCapabilities?._meta?.[STEERING_PROCESSED] === true;
   }
 
-  steeringProcessed(sessionId: string, messageId: string, resultId: string): void {
+  private get attemptsEnabled(): boolean {
+    return this.processingEnabled && this.clientCapabilities?._meta?.[STEERING_ATTEMPT] === true;
+  }
+
+  steeringProcessed(
+    sessionId: string,
+    messageId: string,
+    resultId: string,
+    attempt?: string,
+  ): void {
     if (!this.processingEnabled) return;
-    this.ctx.notify(PROCESSED_METHOD, { sessionId, messageId, resultId }).catch((error) => {
-      this.logger.error("Failed to send steering evidence", error);
-    });
+    this.ctx
+      .notify(PROCESSED_METHOD, {
+        sessionId,
+        messageId,
+        resultId,
+        ...(this.attemptsEnabled && attempt ? { _meta: { [STEERING_ATTEMPT]: attempt } } : {}),
+      })
+      .catch((error) => {
+        this.logger.error("Failed to send steering evidence", error);
+      });
   }
 
   private get steeringMessageIds(): boolean {
@@ -575,6 +592,7 @@ class V2Agent implements AgentHandle, SessionConnection {
         ...airMeta,
         sessionRead: SESSION_READ_SUBAGENTS_CAPABILITY,
         steering: { supported: true },
+        ...(this.attemptsEnabled ? { [STEERING_ATTEMPT]: true } : {}),
         ...(this.processingEnabled ? { [STEERING_PROCESSED]: true } : {}),
         ...(this.steeringMessageIds ? { [STEERING_MESSAGE_ID]: true } : {}),
       },
@@ -689,10 +707,22 @@ class V2Agent implements AgentHandle, SessionConnection {
     if (signal.aborted) throw RequestError.requestCancelled();
     const session = this.session(sessionId, STEER_METHOD);
     const request = { sessionId, prompt };
-    const uuid = session.injectSteer(request);
+    // A correlation token only. Keep it out of the SDK prompt and the idle fallback.
+    const offered = this.attemptsEnabled ? _meta?.[STEERING_ATTEMPT] : undefined;
+    const attempt =
+      typeof offered === "string" && /^[0-9a-f]{32}$/.test(offered) && offered !== "0".repeat(32)
+        ? offered
+        : undefined;
+    const uuid = session.injectSteer(request, attempt);
     if (uuid !== undefined) {
       return this.steeringMessageIds
-        ? { outcome: "injected", _meta: { [STEERING_MESSAGE_ID]: uuid } }
+        ? {
+            outcome: "injected",
+            _meta: {
+              [STEERING_MESSAGE_ID]: uuid,
+              ...(attempt ? { [STEERING_ATTEMPT]: attempt } : {}),
+            },
+          }
         : { outcome: "injected" };
     }
     if (_meta?.steering?.idleBehavior === "promptRequired") {

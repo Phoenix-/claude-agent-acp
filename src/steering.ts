@@ -6,6 +6,7 @@ import { PromptRequest, RequestError } from "@agentclientprotocol/sdk/unstable";
  *  agreed ACP steering wire protocol; advertised to clients via the top-level
  *  `InitializeResponse._meta.steering.supported`. */
 export const STEER_METHOD = "_session/steering";
+export const STEERING_ATTEMPT = "gorynych/steeringAttempt";
 export const STEERING_MESSAGE_ID = "gorynych/steeringMessageId";
 
 /** Request-level steering options. `promptRequired` is opt-in so existing Hosts
@@ -31,7 +32,7 @@ export type SteerRequest = {
  *  remains the default idle behavior; `promptRequired` is returned only when the
  *  Host explicitly opts into the host-owned fallback in request `_meta`. */
 export type SteerResponse =
-  | { outcome: "injected"; _meta?: { [STEERING_MESSAGE_ID]: string } }
+  | { outcome: "injected"; _meta?: { [STEERING_MESSAGE_ID]: string; [STEERING_ATTEMPT]?: string } }
   | { outcome: "startedNewTurn" }
   | { outcome: "promptRequired"; reason: "noRunningTurn" };
 
