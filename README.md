@@ -101,6 +101,12 @@ Clients can also send `_session/steering` with `sessionId` and `prompt` to get a
 response as soon as the message enters Claude Code's queue. Both paths defer delivery while
 permission or elicitation input is open.
 
+A v2 client can request `capabilities._meta["gorynych/steeringMessageId"]: true` at initialization.
+If the response confirms `_meta["gorynych/steeringMessageId"]: true`, the `injected` reply
+includes that key in `_meta` with the UUID of the queued input. The first matching Claude Code
+`started` event or echo emits one `user_message` with that UUID. An input discarded before
+that point has no such update. Clients should wait for the update to confirm insertion.
+
 With no foreground work, `_session/steering` starts a prompt and returns `startedNewTurn` once
 Claude Code takes it in. Set `_meta.steering.idleBehavior` to `"promptRequired"` to receive
 `{ "outcome": "promptRequired", "reason": "noRunningTurn" }` without starting a prompt.

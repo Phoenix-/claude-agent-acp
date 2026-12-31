@@ -3837,6 +3837,58 @@ function scriptTurns(...turns: TurnScript[]): string[] {
 }
 
 describe("ACP v2 steering", () => {
+  it.each(["lifecycle", "echo", "discarded", "unnegotiated"])(
+    "ties a negotiated Steer ID to actual Claude input (%s)",
+    async (delivery) => {
+      const queued = Promise.withResolvers<string>();
+      const accept = Promise.withResolvers<void>();
+      sdk.run = async function* (prompts, options) {
+        const input = prompts[Symbol.asyncIterator]();
+        const first = (await input.next()).value as SDKUserMessage;
+        yield steerEcho(first, options);
+        const steer = (await input.next()).value as SDKUserMessage;
+        queued.resolve(steer.uuid!);
+        await accept.promise;
+        if (delivery !== "echo") {
+          yield {
+            type: "command_lifecycle",
+            state: delivery === "discarded" ? "discarded" : "started",
+            command_uuid: steer.uuid,
+            session_id: options.sessionId,
+          };
+        }
+        if (delivery !== "discarded") yield steerEcho(steer, options);
+        yield result(options, { user_message_uuids: [first.uuid, steer.uuid] });
+        yield idleState(options);
+        while (!(await input.next()).done);
+      };
+      const client = v2Client();
+      await client.app.connectWith(connectRouter(), async (agent) => {
+        const key = "gorynych/steeringMessageId";
+        const negotiated = delivery !== "unnegotiated";
+        const hello = await initializeV2(agent, { _meta: { [key]: negotiated } });
+        const { sessionId } = await agent.request(v2.methods.agent.session.new, { cwd });
+        const prompt = text("identical");
+        const first = await agent.request(v2.methods.agent.session.prompt, { sessionId, prompt });
+        const reply = await agent.request("_session/steering", { sessionId, prompt });
+        const id = await queued.promise;
+        expect(client.updates("user_message")).toHaveLength(1);
+        accept.resolve();
+        await vi.waitFor(() => expect(client.updates("state_update").at(-1)?.state).toBe("idle"));
+        expect(hello._meta?.[key]).toBe(negotiated ? true : undefined);
+        expect(reply).toEqual(
+          negotiated ? { outcome: "injected", _meta: { [key]: id } } : { outcome: "injected" },
+        );
+        expect(id).not.toBe(first.messageId);
+        const ids = [first.messageId];
+        if (negotiated && delivery !== "discarded") ids.push(id);
+        expect(client.updates("user_message").map((row) => row.messageId)).toEqual(ids);
+        expect(client.updates("user_message").at(-1)?.content).toEqual(prompt);
+        expect(client.updates("state_update").map((row) => row.state)).toEqual(["running", "idle"]);
+      });
+    },
+  );
+
   it("keeps an idle steer host-owned on request and otherwise starts a prompt", async () => {
     const echoed = scriptTurns(async function* (options) {
       yield result(options);
@@ -3997,7 +4049,7 @@ describe("ACP v2 steering", () => {
           expect(client.updates("state_update").at(-1)).toMatchObject({
             state: "idle",
             stopReason: reason,
-            usage: { totalTokens: 5 },
+            _meta: { quota: { token_count: { totalTokens: 5 } } },
           }),
         );
         expect(client.cancelledRequests).toEqual(
@@ -4099,11 +4151,15 @@ describe("ACP v2 steering", () => {
         const idle = client.updates("state_update").filter((update) => update.state === "idle");
         expect(idle).toMatchObject([
           {
-            usage: {
-              totalTokens: format === "missing final" ? 5 : format === "unstamped" ? 15 : 10,
+            _meta: {
+              quota: {
+                token_count: {
+                  totalTokens: format === "missing final" ? 5 : format === "unstamped" ? 15 : 10,
+                },
+              },
             },
           },
-          { usage: { totalTokens: 5 } },
+          { _meta: { quota: { token_count: { totalTokens: 5 } } } },
         ]);
       });
     },

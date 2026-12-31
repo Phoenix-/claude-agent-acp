@@ -27,6 +27,7 @@ import {
   quotaMeta,
   resumedFirstResultModelUsage,
   usageTally,
+  type AccumulatedUsage,
   type ModelTokenTally,
 } from "../session-usage.js";
 
@@ -271,12 +272,7 @@ export function combinedEnd(ends: TurnEnd[]): TurnEnd {
     }
   }
   const last = ends[ends.length - 1];
-  const meta = quotaMeta(total, rows);
-  return {
-    result: last.result,
-    usage: { ...total, totalTokens: meta.quota.token_count.totalTokens },
-    _meta: meta,
-  };
+  return { result: last.result, _meta: quotaMeta(total, rows) };
 }
 
 function add(

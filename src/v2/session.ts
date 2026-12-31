@@ -192,8 +192,11 @@ export class V2Session implements RequestTarget {
   private readonly pending = new Map<string, PendingPrompt>();
   /** Priority prompts whose reply still belongs to the open foreground work. */
   private readonly steeredPrompts = new Set<string>();
-  /** Extension steers sent to Claude Code but not yet taken in. */
-  private readonly queuedExtensionSteers = new Set<string>();
+  /** Keep content for the input echo only when the client negotiated message IDs. */
+  private readonly queuedExtensionSteers = new Map<
+    string,
+    v2.PromptRequest["prompt"] | undefined
+  >();
   /** Whether a turn of Claude Code is open: the session's foreground work. */
   private foreground = false;
   /** The prompt whose `started` frame came last in the open turn. */
@@ -605,10 +608,10 @@ export class V2Session implements RequestTarget {
   }
 
   /** The extension acknowledges injection before Claude Code takes the message in. */
-  injectSteer(params: v2.PromptRequest): boolean {
+  injectSteer(params: v2.PromptRequest, echo: boolean): string | undefined {
     if (this.closed) throw RequestError.sessionNotFound(this.sessionId);
     const request = v1PromptRequest(params);
-    if (!this.foreground) return false;
+    if (!this.foreground) return undefined;
     if (
       this.cancelledWork ||
       this.interrupting ||
@@ -628,9 +631,9 @@ export class V2Session implements RequestTarget {
     const uuid = randomUUID();
     const message = { ...promptToClaude(request), uuid };
     this.reports.disarmIdleCompaction("steer");
-    this.queuedExtensionSteers.add(uuid);
+    this.queuedExtensionSteers.set(uuid, echo ? params.prompt : undefined);
     this.pushPrompt(message, true);
-    return true;
+    return uuid;
   }
 
   /** Applies Claude Code priority before sending a follow-up to the running turn. */
@@ -855,7 +858,7 @@ export class V2Session implements RequestTarget {
   async cancel({ awaitInterrupt = true } = {}): Promise<void> {
     if (this.closed || !this.query) return;
     this.reports.disarmIdleCompaction("cancel");
-    const queuedExtensionSteers = [...this.queuedExtensionSteers];
+    const queuedExtensionSteers = [...this.queuedExtensionSteers.keys()];
     this.stopForeground();
     // `cancelQueued` is untyped in the SDK (`Query.interrupt` takes it since
     // the CLI's `interrupt_cancel_queued_v1`): Claude Code then drops the
@@ -881,7 +884,7 @@ export class V2Session implements RequestTarget {
         this.output.cancelled = false;
         this.stopped.interruptFailed(queuedExtensionSteers);
         if (this.foreground) {
-          for (const uuid of this.queuedExtensionSteers) this.steeredPrompts.add(uuid);
+          for (const uuid of this.queuedExtensionSteers.keys()) this.steeredPrompts.add(uuid);
         }
         this.tasks.foregroundCancelFailed();
         // The withdrawn requests reported no `running`: the work goes on.
@@ -904,7 +907,7 @@ export class V2Session implements RequestTarget {
    */
   private stopForeground(): void {
     this.steeredPrompts.clear();
-    const pushed = [...this.queuedExtensionSteers];
+    const pushed = [...this.queuedExtensionSteers.keys()];
     for (const [uuid, prompt] of [...this.pending]) {
       if (prompt.pushed) pushed.push(uuid);
       this.failPrompt(uuid, RequestError.requestCancelled());
@@ -1450,12 +1453,13 @@ export class V2Session implements RequestTarget {
    * nothing (see {@link StoppedWork}).
    */
   private promptStarted(uuid: string): void {
+    const steer = this.queuedExtensionSteers.get(uuid);
     this.queuedExtensionSteers.delete(uuid);
     if (this.stopped.promptStarted(uuid, this.foreground)) return;
     // Claude Code takes its prompts in order: the work that a cancel stopped
     // has ended, also when the cancel came while it ran nothing.
     this.tasks.foregroundCancelEnded();
-    this.inserted(uuid);
+    this.inserted(uuid, steer);
     this.openTurn(uuid);
   }
 
@@ -1468,13 +1472,14 @@ export class V2Session implements RequestTarget {
    * once, and a fork finds it once Claude Code stored the message. A slash
    * command gets none.
    */
-  private inserted(uuid: string): void {
+  private inserted(uuid: string, steer?: v2.PromptRequest["prompt"]): void {
     const prompt = this.takePrompt(uuid);
-    if (!prompt) return;
+    const content = prompt?.prompt ?? steer;
+    if (!content) return;
     this.fileChanges?.promptStarted(uuid);
-    this.send({ sessionUpdate: "user_message", messageId: uuid, content: prompt.prompt });
+    this.send({ sessionUpdate: "user_message", messageId: uuid, content });
     // Claude Code stores a prompt that gets a cursor: it is the newest entry now.
-    if (promptGetsCursor(prompt.prompt)) {
+    if (promptGetsCursor(content)) {
       if (this.hasHistory) {
         const cursor = forkCursorUpdate(uuid);
         this.send(this.connection.rewind ? withRewindCapability(cursor) : cursor);
@@ -1482,7 +1487,7 @@ export class V2Session implements RequestTarget {
       this.lastEntry = uuid;
     }
     this.hasHistory = true;
-    prompt.resolve({ messageId: uuid });
+    prompt?.resolve({ messageId: uuid });
   }
 
   /**
