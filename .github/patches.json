@@ -20,8 +20,13 @@
     "pr": "https://github.com/Phoenix-/claude-agent-acp/tree/fix/resume-updated-at"
   },
   {
-    "name": "patch/autonomous-turn-cancel",
-    "commit": "61bd540dcb53096c16f39c2b83a444bf34c0090b",
-    "pr": "https://github.com/agentclientprotocol/claude-agent-acp/pull/1870"
+    "name": "patch/claude-cancel-120",
+    "commit": "90084a7239dfab1fdb2502ab6790b411100b27a2",
+    "pr": "https://github.com/Phoenix-/claude-agent-acp/tree/patch/claude-cancel-120"
+  },
+  {
+    "name": "patch/steer-confirmed-120",
+    "commit": "8fa6b8e778d604d4ab5522226e63e4ed64385b35",
+    "pr": "https://github.com/Phoenix-/claude-agent-acp/tree/patch/steer-confirmed-120"
   }
 ]
