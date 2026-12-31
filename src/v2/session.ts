@@ -14,7 +14,7 @@
  * - The foreground work is Claude Code's turn: it starts with a prompt's
  *   `started` frame or echo, or with the main conversation's output (a
  *   cycle that Claude Code starts on its own, such as after a background
- *   task ends), and ends with the turn's `result`, whose stop reason, usage
+ *   task ends), and ends with the turn's `result`, whose stop reason
  *   and quota the idle carries (see `outcome.ts`). Claude Code's own
  *   `session_state_changed` stays `running` while background subagents work,
  *   which v2 lists as background work instead (`background`), so its `idle`
@@ -94,6 +94,7 @@ import { TurnFileChanges } from "./file-changes.js";
 import { SessionCommands } from "./commands.js";
 import type { SessionConfig } from "./config.js";
 import {
+  combinedEnd,
   idleOutcome,
   isPlaceholderResult,
   ResultUsage,
@@ -108,6 +109,7 @@ import { SessionOutput } from "./stream.js";
 import type { AdapterCommandContext } from "../adapter-command.js";
 import { SessionAdapterCommands } from "./adapter-commands.js";
 import { RemoteControlAtStartup } from "../remote-control.js";
+import { TokenUsageReports } from "../token-usage.js";
 import { clearTaskState } from "../tools.js";
 import { SessionTasks, type RequestTarget, type RequestContext } from "./tasks.js";
 
@@ -177,9 +179,8 @@ type McpServers = Parameters<Query["setMcpServers"]>[0];
 type CommandLifecycleFrame = { type: "command_lifecycle"; command_uuid: string; state: string };
 
 /**
- * How long a rewind waits for the Claude Code process of the query that it
- * replaced to exit. The SDK kills a process that still runs 7 seconds after
- * its query closed.
+ * How long a close waits for the Claude Code process of its query to exit.
+ * The SDK kills a process that still runs 7 seconds after its query closed.
  */
 const PROCESS_EXIT_TIMEOUT_MS = 10_000;
 
@@ -191,6 +192,8 @@ export class V2Session implements RequestTarget {
   private readonly pending = new Map<string, PendingPrompt>();
   /** Priority prompts whose reply still belongs to the open foreground work. */
   private readonly steeredPrompts = new Set<string>();
+  /** Extension steers sent to Claude Code but not yet taken in. */
+  private readonly queuedExtensionSteers = new Set<string>();
   /** Whether a turn of Claude Code is open: the session's foreground work. */
   private foreground = false;
   /** The prompt whose `started` frame came last in the open turn. */
@@ -264,6 +267,7 @@ export class V2Session implements RequestTarget {
   readonly output: SessionOutput;
   /** Usage, quota, notices, compactions and the title (see {@link SessionReports}). */
   readonly reports: SessionReports;
+  private readonly tokenUsage: TokenUsageReports;
   /** Resolves the adapter's own `/compact` once a turn ends (see {@link compact}). */
   private ownCommandDone: (() => void) | undefined;
   /** The `background` lists of the session and its children, stamped on each state. */
@@ -340,6 +344,7 @@ export class V2Session implements RequestTarget {
       },
       cwd,
     };
+    this.tokenUsage = new TokenUsageReports(sessionId, connection.logger);
     this.reports = new SessionReports({
       sessionId,
       logger: connection.logger,
@@ -370,6 +375,7 @@ export class V2Session implements RequestTarget {
         translator: connection.translator,
         background: this.background,
         reportsBackground,
+        tokenUsage: this.tokenUsage,
         send: (notification) => this.sendNotification(notification),
         rootState: () => this.foregroundState(),
         // A cancel withdraws the requests of the subagents that the work waits on.
@@ -598,6 +604,48 @@ export class V2Session implements RequestTarget {
     return this.keys.once(key, (attempt) => this.submit(params, request, guard, attempt, signal));
   }
 
+  /** The extension acknowledges injection before Claude Code takes the message in. */
+  injectSteer(params: v2.PromptRequest): boolean {
+    if (this.closed) throw RequestError.sessionNotFound(this.sessionId);
+    const request = v1PromptRequest(params);
+    if (!this.foreground) return false;
+    if (
+      this.cancelledWork ||
+      this.interrupting ||
+      (this.lastEnd && !this.cycleOpen && !this.steeredPrompts.size)
+    ) {
+      throw RequestError.invalidRequest(
+        undefined,
+        "Claude is ending the turn. Try again when it ends.",
+      );
+    }
+    if (this.adapterCommands.isRunning) {
+      throw RequestError.invalidRequest(
+        undefined,
+        "An adapter command is running. Try steering when it ends.",
+      );
+    }
+    const uuid = randomUUID();
+    const message = { ...promptToClaude(request), uuid };
+    this.reports.disarmIdleCompaction("steer");
+    this.queuedExtensionSteers.add(uuid);
+    this.pushPrompt(message, true);
+    return true;
+  }
+
+  /** Applies Claude Code priority before sending a follow-up to the running turn. */
+  private pushPrompt(message: SDKUserMessage & { uuid: string }, followUp: boolean): void {
+    if (followUp) {
+      // Interrupting an open input callback would withdraw the client's request.
+      message.priority = steeringPriority(this.requests.size > 0 || this.tasks.hasOpenRequests());
+      if (message.priority !== "later" || this.queuedExtensionSteers.has(message.uuid)) {
+        this.steeredPrompts.add(message.uuid);
+      }
+    }
+    this.adapterCommands.pushed(message.uuid);
+    this.input.push(message);
+  }
+
   /**
    * Sends the prompt to Claude Code as the message `attempt.uuid` (see
    * {@link prompt}).
@@ -628,7 +676,7 @@ export class V2Session implements RequestTarget {
       // The notice of a mode fallback at the session's start, which sends it at once.
       void this.config.promptSent();
     };
-    const message: SDKUserMessage = { ...promptToClaude(request), uuid };
+    const message = { ...promptToClaude(request), uuid };
     /** What a prompt that is new to the session registers before it goes to Claude Code. */
     const accept = () => {
       if (!guard) sent();
@@ -717,17 +765,10 @@ export class V2Session implements RequestTarget {
             }
             this.fileChanges?.requested(uuid, params._meta);
           }
-          if (this.foreground || [...this.pending.values()].some((prompt) => prompt.pushed)) {
-            message.priority = steeringPriority(
-              this.requests.size > 0 || this.tasks.hasOpenRequests(),
-            );
-            // A `next` prompt that Claude Code takes in after the cycle's
-            // last tool call runs as a second cycle: the turn waits for it.
-            if (message.priority !== "later") this.steeredPrompts.add(uuid);
-          }
+          const followUp =
+            this.foreground || [...this.pending.values()].some((prompt) => prompt.pushed);
           pending.pushed = true;
-          this.adapterCommands.pushed(uuid);
-          this.input.push(message);
+          this.pushPrompt(message, followUp);
           this.reports.promptQueued(request.prompt);
         });
     });
@@ -814,6 +855,7 @@ export class V2Session implements RequestTarget {
   async cancel({ awaitInterrupt = true } = {}): Promise<void> {
     if (this.closed || !this.query) return;
     this.reports.disarmIdleCompaction("cancel");
+    const queuedExtensionSteers = [...this.queuedExtensionSteers];
     this.stopForeground();
     // `cancelQueued` is untyped in the SDK (`Query.interrupt` takes it since
     // the CLI's `interrupt_cancel_queued_v1`): Claude Code then drops the
@@ -824,11 +866,12 @@ export class V2Session implements RequestTarget {
     const done = interrupt.call(this.query, { cancelQueued: true }).then(
       () => undefined,
       (error: unknown) => {
+        // A close ends the query without waiting for the interrupt's answer.
+        if (this.closed) return;
         this.connection.logger.error(`Session ${this.sessionId}: the interrupt failed`, error);
         // The SDK can reject the interrupt on transport close before the reader
         // sees the query end. Only a CLI refusal means the work was not cancelled.
         if (
-          this.closed ||
           !(error instanceof Error) ||
           !("errorClass" in error) ||
           error.errorClass !== "control_request_failed"
@@ -836,7 +879,10 @@ export class V2Session implements RequestTarget {
           return;
         this.cancelledWork = false;
         this.output.cancelled = false;
-        this.stopped.interruptFailed();
+        this.stopped.interruptFailed(queuedExtensionSteers);
+        if (this.foreground) {
+          for (const uuid of this.queuedExtensionSteers) this.steeredPrompts.add(uuid);
+        }
         this.tasks.foregroundCancelFailed();
         // The withdrawn requests reported no `running`: the work goes on.
         this.reportState();
@@ -858,7 +904,7 @@ export class V2Session implements RequestTarget {
    */
   private stopForeground(): void {
     this.steeredPrompts.clear();
-    const pushed: string[] = [];
+    const pushed = [...this.queuedExtensionSteers];
     for (const [uuid, prompt] of [...this.pending]) {
       if (prompt.pushed) pushed.push(uuid);
       this.failPrompt(uuid, RequestError.requestCancelled());
@@ -877,11 +923,9 @@ export class V2Session implements RequestTarget {
   }
 
   /**
-   * Sets the initial values of a setup request's `configOptions` (see
-   * `SessionConfig.setInitial`), and has the reports follow the model they
-   * leave. It sends nothing, on a session that a `session/resume` found
-   * active too: the setup response carries the options to the connection
-   * that asked, and a session is active on one connection only.
+   * Applies `configOptions` and updates the model used for reports.
+   * The setup response carries the new values. If an active session's
+   * resume fails, the agent reports changes in a `config_option_update`.
    */
   async setInitialConfigOptions(
     entries: readonly v2.SetSessionConfigOptionRequest[],
@@ -917,14 +961,20 @@ export class V2Session implements RequestTarget {
 
   /**
    * Cancels as `session/cancel` does, ends the open turn with its cancelled
-   * idle, then ends the query, which stops the background work too. Nothing
-   * of the session goes out after it resolves. It does not wait for Claude
-   * Code to end the work: the query's end stops it, and the
-   * tool calls that the work leaves open end `cancelled` before its idle.
+   * idle, then ends the query, which stops the background work too. The tool
+   * calls that the work leaves open end `cancelled` before its idle. Nothing
+   * of the session goes out after it resolves.
+   *
+   * It resolves once the Claude Code process has exited. The process can write
+   * the last messages to the transcript as late as its exit, and a resume
+   * before that would not find them. The wait takes at most
+   * {@link PROCESS_EXIT_TIMEOUT_MS}, as the SDK does not report every exit.
    */
   close(): Promise<void> {
     this.closing ??= (async () => {
-      if (!this.closed) this.stopForeground();
+      // Without the interrupt, a running turn goes on until the SDK ends the
+      // process, 2 seconds after the query closed.
+      void this.cancel();
       // v2 asks to withdraw every request of the session before the close
       // response, also its background subagents' and the MCP OAuth runs'.
       this.tasks.withdrawAll();
@@ -940,6 +990,10 @@ export class V2Session implements RequestTarget {
       this.endReports();
       this.input.end();
       this.query?.close();
+      await Promise.race([
+        this.processExit,
+        new Promise((resolve) => setTimeout(resolve, PROCESS_EXIT_TIMEOUT_MS).unref()),
+      ]);
     })();
     return this.closing;
   }
@@ -950,12 +1004,7 @@ export class V2Session implements RequestTarget {
    * terminals exit and its listed tool calls end before the list drops them,
    * as when a query ends. A subagent that still works ends `error`. Then it
    * closes as {@link close} does. With `rewound`, the client's
-   * `session/rewind` replaced the query: such a subagent ends `cancelled`,
-   * and the result waits for the Claude Code process to exit, so that no
-   * background command of it runs after the rewind's response. It waits for
-   * at most {@link PROCESS_EXIT_TIMEOUT_MS}: the SDK's typings do not have
-   * the hook that reports the exit, and the SDK does not call it for the
-   * process of a client's `spawnClaudeCodeProcess`.
+   * `session/rewind` replaced the query: such a subagent ends `cancelled`.
    */
   async retire(rewound = false): Promise<void> {
     if (!this.closed && !this.closing) {
@@ -969,17 +1018,16 @@ export class V2Session implements RequestTarget {
       );
     }
     await this.close();
-    if (!rewound) return;
-    await Promise.race([
-      this.processExit,
-      new Promise((resolve) => setTimeout(resolve, PROCESS_EXIT_TIMEOUT_MS).unref()),
-    ]);
   }
 
   // --- Permission requests -----------------------------------------------
 
   get airClient(): boolean {
     return this.connection.air.client;
+  }
+
+  currentMode(): string {
+    return this.config.currentMode();
   }
 
   availableModes(): string[] {
@@ -1190,9 +1238,9 @@ export class V2Session implements RequestTarget {
 
   /**
    * Handles one message. Only a `/mcp` turn's result, a result whose turn
-   * reads file-change reports, a subagent's restore from the history and the
+   * reads file-change reports, the reads of a subagent's history and the
    * usage read of a rejected rate limit are awaited (see {@link result},
-   * {@link endTurn}, `SessionTasks.restored` and
+   * {@link endTurn}, `SessionTasks.handled` and
    * `QuotaStatusReporter.noteRateLimit`).
    */
   private handle(message: SDKMessage): void | Promise<void> {
@@ -1202,8 +1250,10 @@ export class V2Session implements RequestTarget {
     // Before the tasks take a subagent's messages: its file edits are the turn's.
     this.fileChanges?.message(message);
     // Task events, and a subagent's messages, which go to its session.
-    // A subagent that a task restores from the history is read before the next message.
-    if (this.tasks.handle(message)) return this.tasks.restored();
+    // What a task reads from a subagent's history is read before the next message.
+    if (this.tasks.handle(message)) return this.tasks.handled();
+    const modelCall = this.tokenUsage.modelCall(message);
+    if (modelCall) this.send(modelCall);
     this.lastEntry = endEntryAfter(message, this.lastEntry);
     switch (message.type) {
       case "conversation_reset":
@@ -1400,6 +1450,7 @@ export class V2Session implements RequestTarget {
    * nothing (see {@link StoppedWork}).
    */
   private promptStarted(uuid: string): void {
+    this.queuedExtensionSteers.delete(uuid);
     if (this.stopped.promptStarted(uuid, this.foreground)) return;
     // Claude Code takes its prompts in order: the work that a cancel stopped
     // has ended, also when the cancel came while it ran nothing.
@@ -1452,15 +1503,24 @@ export class V2Session implements RequestTarget {
     // Every result moves the usage reading on, also one that ends nothing.
     const end = this.usage.record(message);
     if (isPlaceholderResult(message)) return;
+    if (this.tasks.schedules.takeChanges()) this.tasks.publish();
     this.idleOwed = true;
     const served =
       message.user_message_uuids ?? (message.user_message_uuid ? [message.user_message_uuid] : []);
-    for (const uuid of served) this.steeredPrompts.delete(uuid);
+    for (const uuid of served) {
+      this.steeredPrompts.delete(uuid);
+      this.queuedExtensionSteers.delete(uuid);
+    }
     // Older CLIs omit the result's prompt list. An accepted priority prompt
     // is answered by the next result that did not abort the preceding cycle.
-    if (served.length === 0 && !isAbortedResult(message)) {
+    if (
+      served.length === 0 &&
+      !isAbortedResult(message) &&
+      !(message.origin && AUTONOMOUS_RESULT_ORIGINS.has(message.origin.kind))
+    ) {
       for (const uuid of this.steeredPrompts) {
-        if (!this.pending.has(uuid)) this.steeredPrompts.delete(uuid);
+        if (!this.pending.has(uuid) && !this.queuedExtensionSteers.has(uuid))
+          this.steeredPrompts.delete(uuid);
       }
     }
     const { dropped, interrupted } = this.stopped.result(message);
@@ -1493,7 +1553,7 @@ export class V2Session implements RequestTarget {
       this.exitPlanInterruption = undefined;
       this.cancelledWork = true;
     }
-    this.lastEnd = end;
+    this.lastEnd = this.lastEnd ? combinedEnd([this.lastEnd, end]) : end;
     const local = this.turnLocalCommand;
     if (message.stop_reason === "refusal") {
       // The refused message shows nothing: its explanation answers.
@@ -1844,13 +1904,14 @@ export class V2Session implements RequestTarget {
   /** Fails the prompt `uuid` if it is not answered yet. Returns whether it was pending. */
   private failPrompt(uuid: string, error: unknown): boolean {
     const prompt = this.takePrompt(uuid);
+    const queuedSteer = this.queuedExtensionSteers.delete(uuid);
     const steered = this.steeredPrompts.delete(uuid);
     if (prompt) {
       this.localCommands.delete(uuid);
       this.fileChanges?.promptFailed(uuid, error);
       prompt.reject(error);
     }
-    if (steered && !this.cycleOpen) void this.endTurn();
+    if ((steered || (queuedSteer && this.cancelledWork)) && !this.cycleOpen) void this.endTurn();
     this.checkBoundary();
     return prompt !== undefined;
   }
@@ -1858,6 +1919,7 @@ export class V2Session implements RequestTarget {
   private failPending(error: unknown): void {
     // The query's close or failure owns the turn's outcome.
     this.steeredPrompts.clear();
+    this.queuedExtensionSteers.clear();
     for (const uuid of [...this.pending.keys()]) this.failPrompt(uuid, error);
   }
 }
