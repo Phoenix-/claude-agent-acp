@@ -1,6 +1,8 @@
-// Run from the fork checkout. Only the temporary index-free Git objects change.
+// Run from the fork checkout. Never touch the checkout's index.
 import { execFileSync } from "node:child_process";
-import { readFileSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 function git(...args) {
   return execFileSync("git", args, { encoding: "utf8" }).trim();
@@ -30,7 +32,25 @@ for (const { name, commit, pr } of patches) {
   notes.push(name + ": " + commit + " (" + pr + ")");
 }
 
-const tree = git("rev-parse", head + "^{tree}");
+// The release token can publish code but cannot import upstream CI changes.
+// Keep exactly the workflows of the checkout that owns this recipe.
+function releaseTree(source) {
+  const path = ".github/workflows";
+  if (!git("ls-tree", "HEAD", path) && !git("ls-tree", source, path)) {
+    return git("rev-parse", source + "^{tree}");
+  }
+  const temp = mkdtempSync(join(tmpdir(), "compose-index-"));
+  try {
+    const env = { ...process.env, GIT_INDEX_FILE: join(temp, "index") };
+    const index = (...args) => execFileSync("git", args, { env, encoding: "utf8" }).trim();
+    index("read-tree", source);
+    index("restore", "--source=HEAD", "--staged", "--", path);
+    return index("write-tree");
+  } finally {
+    rmSync(temp, { recursive: true, force: true });
+  }
+}
+const tree = releaseTree(head);
 const prefix = tag + "-gorynych.";
 const tags = git("tag", "--list", prefix + "*", "--sort=-version:refname").split("\n");
 const last = tags.find((value) => /^\d+$/.test(value.slice(prefix.length)));

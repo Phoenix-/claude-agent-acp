@@ -32,7 +32,10 @@ npm ci --ignore-scripts && npm run check && npm run build && npm run test:run
 ```
 
 The generated commit has one parent, the upstream release. Its message records
-the recipe. Tags use `vX.Y.Z-gorynych.N` starting at 1 per upstream version.
+the recipe. Only `.github/workflows` comes from the fork checkout at HEAD.
+This keeps the release token from publishing changes to CI definitions.
+All other files come from the upstream release with the pinned patches.
+Tags use `vX.Y.Z-gorynych.N` starting at 1 per upstream version.
 An unchanged recipe and tree reuse the latest numeric revision. Legacy hash tags
 remain untouched. Package version stamping happens after tests, before the final
 build and npm pack. GitHub Releases hosts the tarball and SHA256SUMS.

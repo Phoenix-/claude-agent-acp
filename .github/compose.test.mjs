@@ -23,7 +23,15 @@ test("rebuild from the release, isolate later commits and reuse only identical r
   git("config", "user.name", "Test");
   git("config", "user.email", "test@example.org");
   mkdirSync(join(cwd, ".github"));
+  mkdirSync(join(cwd, ".github", "workflows"));
+  commit(".github/workflows/build.yml", "upstream");
+  commit(".github/workflows/only-upstream.yml", "upstream");
+  commit(".github/other", "upstream");
   const base = commit("package.json", '{"version":"1.0.0"}');
+  git("rm", ".github/workflows/only-upstream.yml");
+  commit(".github/workflows/build.yml", "fork");
+  commit(".github/workflows/only-fork.yml", "fork");
+  commit(".github/other", "fork");
   commit("unreleased", "exclude");
   const patch = commit("feature", "include");
   function compose(commits) {
@@ -45,13 +53,20 @@ test("rebuild from the release, isolate later commits and reuse only identical r
         .map((line) => line.split("=")),
     );
   }
+  write("staged", "local");
+  git("add", "staged");
+  const local = git("write-tree");
   const first = compose([patch]);
+  assert.equal(git("write-tree"), local);
+  assert.equal(git("rev-parse", first.target + ":.github/workflows"), git("rev-parse", "HEAD:.github/workflows"));
+  assert.equal(git("show", first.target + ":.github/other"), "upstream");
   assert.equal(first.version, "1.0.0-gorynych.1");
-  assert.equal(git("ls-tree", "--name-only", first.target), "feature\npackage.json");
+  assert.equal(git("ls-tree", "--name-only", first.target), ".github\nfeature\npackage.json");
   git("tag", "v" + first.version, first.target);
   assert.deepEqual(compose([patch]), first);
   assert.equal(compose([]).version, "1.0.0-gorynych.2");
   assert.throws(() => compose([patch, patch]), /already present/);
+  git("restore", "--staged", "staged");
   git("checkout", "-q", "--detach", base);
   const conflict = commit("feature", "other");
   assert.throws(() => compose([patch, conflict]), /merge-tree/);
