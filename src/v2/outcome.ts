@@ -27,6 +27,7 @@ import {
   quotaMeta,
   resumedFirstResultModelUsage,
   usageTally,
+  type AccumulatedUsage,
   type ModelTokenTally,
 } from "../session-usage.js";
 
@@ -245,4 +246,46 @@ export class ResultUsage {
     this.reading = reading;
     return { result, _meta: quotaMeta(usageTally(result.usage), rows) };
   }
+}
+
+/** The end of a turn of several results: the last result, with their usage summed. */
+export function combinedEnd(ends: TurnEnd[]): TurnEnd {
+  const total: AccumulatedUsage = {
+    inputTokens: 0,
+    outputTokens: 0,
+    cachedReadTokens: 0,
+    cachedWriteTokens: 0,
+  };
+  const rows: ModelTokenTally = {};
+  for (const { _meta } of ends) {
+    add(total, _meta.quota.token_count);
+    for (const row of _meta.quota.model_usage) {
+      add(
+        (rows[row.model] ??= {
+          inputTokens: 0,
+          outputTokens: 0,
+          cachedReadTokens: 0,
+          cachedWriteTokens: 0,
+        }),
+        row.token_count,
+      );
+    }
+  }
+  const last = ends[ends.length - 1];
+  return { result: last.result, _meta: quotaMeta(total, rows) };
+}
+
+function add(
+  into: AccumulatedUsage,
+  count: {
+    inputTokens: number;
+    outputTokens: number;
+    cachedInputTokens: number;
+    cachedWriteTokens: number;
+  },
+): void {
+  into.inputTokens += count.inputTokens;
+  into.outputTokens += count.outputTokens;
+  into.cachedReadTokens += count.cachedInputTokens;
+  into.cachedWriteTokens += count.cachedWriteTokens;
 }

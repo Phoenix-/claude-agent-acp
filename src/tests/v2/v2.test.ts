@@ -6996,6 +6996,7 @@ describe("ACP v2 core", () => {
         }),
       );
       expect(response._meta?.jetbrains).toEqual(expected?.jetbrains);
+      expect(response._meta?.steering).toEqual({ supported: true });
     });
 
     it.each([
